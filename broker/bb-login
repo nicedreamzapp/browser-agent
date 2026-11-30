@@ -176,7 +176,7 @@ class Lease:
 STATE_JS = r'''(()=>{
 const vis=e=>{if(!e)return false;const r=e.getBoundingClientRect();const s=getComputedStyle(e);return r.width>2&&r.height>2&&s.visibility!=='hidden'&&s.display!=='none'&&!e.disabled};
 const meta=i=>[i.name,i.id,i.autocomplete,i.placeholder,i.getAttribute('aria-label'),i.className].join(' ').replace(/([a-z])([A-Z])/g,'$1 $2').replace(/[_-]/g,' ');
-const ins=[...document.querySelectorAll('input')].filter(vis);
+const dq=sel=>{const o=[];const w=r=>{r.querySelectorAll('*').forEach(e=>{if(e.matches(sel))o.push(e);if(e.shadowRoot)w(e.shadowRoot)})};w(document);return o};const ins=dq('input').filter(vis);
 const pw=ins.filter(i=>i.type==='password');
 const user=ins.filter(i=>/^(email|text|tel)$/.test(i.type)&&/user|login|email|account|identifier|session|phone|name/i.test(meta(i))&&!/search|\botp\b|\bcode\b/i.test(meta(i)));
 const otp=ins.filter(i=>i.type!=='password'&&i.type!=='hidden'&&(/one-time-code/.test(i.autocomplete||'')||/\b(otp|totp|2fa|mfa|pin|sms|code|passcode|verification|token)\b|two.?factor|one.?time/i.test(meta(i))));
@@ -197,7 +197,7 @@ const vis=e=>{if(!e)return false;const r=e.getBoundingClientRect();const s=getCo
 const meta=i=>[i.name,i.id,i.autocomplete,i.placeholder,i.getAttribute('aria-label'),i.className].join(' ').replace(/([a-z])([A-Z])/g,'$1 $2').replace(/[_-]/g,' ');
 const set=(el,v)=>{el.focus();const s=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set;s.call(el,v);
  el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));return 1};
-const ins=[...document.querySelectorAll('input')].filter(vis);
+const dq=sel=>{const o=[];const w=r=>{r.querySelectorAll('*').forEach(e=>{if(e.matches(sel))o.push(e);if(e.shadowRoot)w(e.shadowRoot)})};w(document);return o};const ins=dq('input').filter(vis);
 const pe=ins.find(i=>i.type==='password');
 let ue=ins.find(i=>/username|current-username/.test(i.autocomplete||''))||ins.find(i=>/^(email|text|tel)$/.test(i.type)&&/user|login|email|account|identifier|session|phone|name/i.test(meta(i))&&!/search|\botp\b|\bcode\b/i.test(meta(i)));
 let n=0;if(doUser&&ue)n+=set(ue,u);if(doPw&&pe)n+=set(pe,p);return n}'''
@@ -207,7 +207,7 @@ const vis=e=>{if(!e)return false;const r=e.getBoundingClientRect();const s=getCo
 const meta=i=>[i.name,i.id,i.autocomplete,i.placeholder,i.getAttribute('aria-label'),i.className].join(' ').replace(/([a-z])([A-Z])/g,'$1 $2').replace(/[_-]/g,' ');
 const set=(el,v)=>{el.focus();const s=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set;s.call(el,v);
  el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new KeyboardEvent('keyup',{bubbles:true,key:v.slice(-1)}));el.dispatchEvent(new Event('change',{bubbles:true}));return 1};
-const ins=[...document.querySelectorAll('input')].filter(vis);
+const dq=sel=>{const o=[];const w=r=>{r.querySelectorAll('*').forEach(e=>{if(e.matches(sel))o.push(e);if(e.shadowRoot)w(e.shadowRoot)})};w(document);return o};const ins=dq('input').filter(vis);
 const boxes=ins.filter(i=>i.maxLength===1&&/^(text|tel|number|)$/.test(i.type));
 if(boxes.length>=code.length){code.split('').forEach((c,k)=>set(boxes[k],c));return 'boxes'}
 const el=ins.find(i=>/one-time-code/.test(i.autocomplete||''))||ins.find(i=>i.type!=='password'&&/\b(otp|totp|2fa|mfa|pin|sms|code|passcode|verification|token)\b|two.?factor|one.?time/i.test(meta(i)));
@@ -215,10 +215,10 @@ if(!el)return '';set(el,code);return 'field'}'''
 
 SUBMIT_JS = r'''(()=>{
 const vis=e=>{if(!e)return false;const r=e.getBoundingClientRect();const s=getComputedStyle(e);return r.width>2&&r.height>2&&s.visibility!=='hidden'&&s.display!=='none'&&!e.disabled};
-const ins=[...document.querySelectorAll('input')].filter(vis);
+const dq=sel=>{const o=[];const w=r=>{r.querySelectorAll('*').forEach(e=>{if(e.matches(sel))o.push(e);if(e.shadowRoot)w(e.shadowRoot)})};w(document);return o};const ins=dq('input').filter(vis);
 const f=(ins.find(i=>i.type==='password')||ins.find(i=>/one-time-code/.test(i.autocomplete||''))||ins[0]||{}).form;
 let b=f?[...f.querySelectorAll('button[type=submit],input[type=submit],button:not([type])')].find(vis):null;
-if(!b)b=[...document.querySelectorAll('button,input[type=submit],[role=button]')].filter(vis).find(e=>/^(sign ?in|log ?in|continue|next|verify|submit|confirm)$/i.test((e.innerText||e.value||'').trim()));
+if(!b)b=dq('button,input[type=submit],[role=button]').filter(vis).find(e=>/^(sign ?in|log ?in|continue|next|verify|submit|confirm)$/i.test((e.innerText||e.value||'').trim()));
 if(!b)return null;const r=b.getBoundingClientRect();window.__bbl_form=f||null;return {x:r.x+r.width/2,y:r.y+r.height/2,label:(b.innerText||b.value||'').trim().slice(0,30)}})()'''
 
 
