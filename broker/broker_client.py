@@ -23,6 +23,13 @@ from websocket import create_connection, WebSocketTimeoutException
 
 import os, socket
 BROKER = os.environ.get("BROKER_URL", "http://127.0.0.1:9223")
+# 2026-11-23: hidden jobs run in a separate windowless (headless) Brave behind its own
+# broker, so nothing an agent opens can ever draw on Matt's screen. Matt 11/23: "I don't
+# want shit on my screen anymore". It never falls back to his Brave: no windowless
+# browser = the job fails and says so. BB_WINDOWLESS=0 turns it off.
+HIDDEN_BROKER = os.environ.get("BROKER_HIDDEN_URL", "http://127.0.0.1:9233")
+WINDOWLESS = os.environ.get("BB_WINDOWLESS", "1") != "0" and \
+    os.path.isdir(os.path.expanduser("~/.hq-hidden-brave"))   # machines that have the windowless browser
 RENEW_EVERY = 60
 TTL = 300
 # 2026-11-07: clicks in a hidden tab hung for minutes (Chrome holds input replies for
@@ -33,8 +40,8 @@ ASK = (" Do not retry or loop: ask Matt in one line what to do, quoting only the
        " visible_labels() returns after a fresh screenshot.")
 
 
-def _post(path, payload):
-    req = Request(BROKER + path, data=json.dumps(payload).encode(),
+def _post(path, payload, base=None):
+    req = Request((base or BROKER) + path, data=json.dumps(payload).encode(),
                   headers={"Content-Type": "application/json"}, method="POST")
     with urlopen(req, timeout=15) as r:
         return json.load(r)
@@ -400,6 +407,11 @@ def lease(owner, url=None, purpose=None, hidden=True, ttl=TTL, step_timeout=None
     touches his screen. It falls back to a hidden tab in his Brave when the virtual Mac is
     busy or unset on this machine, the site is a one-session site (bank, government,
     Authorize.net), or agent_mac=False. BB_AGENT_MAC=0 turns it off everywhere."""
+    if WINDOWLESS and hidden and not handback:
+        with _brave_lease(owner, url, purpose, hidden, ttl, step_timeout, matt_ok, handback,
+                          base=HIDDEN_BROKER) as tab:
+            yield tab
+        return
     use = agent_mac if agent_mac is not None else os.environ.get("BB_AGENT_MAC", "1") != "0"
     if handback:            # Matt said he is done in the shown tab: work in that tab, now
         use = False
@@ -433,7 +445,7 @@ def lease(owner, url=None, purpose=None, hidden=True, ttl=TTL, step_timeout=None
 
 @contextmanager
 def _brave_lease(owner, url=None, purpose=None, hidden=True, ttl=TTL, step_timeout=None, matt_ok=False,
-                 handback=False):
+                 handback=False, base=None):
     """Hold a tab for one job. One agent tab per site: when an agent's tab on that site is
     already open the broker hands you that tab (tab.reused_tab_of says whose) instead of
     a second one. Every CDP step is capped at `step_timeout` s (default STEP_TIMEOUT).
@@ -442,7 +454,8 @@ def _brave_lease(owner, url=None, purpose=None, hidden=True, ttl=TTL, step_timeo
     every step in ONE script and ONE lease; matt_ok=True only when Matt said to retry."""
     try:
         g = _post("/lease", {"owner": owner, "url": url, "purpose": purpose,
-                             "hidden": hidden, "ttl": ttl, "matt_ok": matt_ok, "handback": handback})
+                             "hidden": hidden, "ttl": ttl, "matt_ok": matt_ok, "handback": handback},
+                  base=base)
     except HTTPError as e:
         if e.code not in (423, 429):
             raise
@@ -459,7 +472,7 @@ def _brave_lease(owner, url=None, purpose=None, hidden=True, ttl=TTL, step_timeo
         while not stop.wait(RENEW_EVERY):
             for attempt in range(5):
                 try:
-                    _post("/renew", {"lease_id": g["lease_id"], "ttl": ttl})
+                    _post("/renew", {"lease_id": g["lease_id"], "ttl": ttl}, base=base)
                     break
                 except HTTPError as e:
                     if e.code == 404:
@@ -480,7 +493,7 @@ def _brave_lease(owner, url=None, purpose=None, hidden=True, ttl=TTL, step_timeo
         if tab is not None:
             tab.close()
         try:
-            _post("/release", {"lease_id": g["lease_id"]})
+            _post("/release", {"lease_id": g["lease_id"]}, base=base)
         except Exception:
             pass  # the reaper will collect it
 

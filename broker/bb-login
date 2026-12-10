@@ -118,7 +118,10 @@ def pick(rows, user=None):
     if not rows:
         return None
     good = [r for r in rows if LOGINISH.search(urlparse(r["url"]).path or "")]
-    return (good or rows)[0]
+    row = dict((good or rows)[0])
+    if user and not row.get("user"):   # vault row saved without a username (Yahoo 12/10): use --user
+        row["user"] = user
+    return row
 
 
 def login_url(row, override=None):

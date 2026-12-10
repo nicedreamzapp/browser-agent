@@ -17,9 +17,10 @@ APP="${BROWSER_APP:-Brave Browser}"   # or "Google Chrome"
 if curl -sf -m 3 "http://127.0.0.1:$PORT/json/version" >/dev/null 2>&1; then
   echo "browser already answering CDP on $PORT"; exit 0
 fi
-osascript -e "tell application \"$APP\" to quit" >/dev/null 2>&1 || true
+# 2026-11-27: quit only the real Brave; the windowless agent Brave (--user-data-dir) shares the app
+for p in $(pgrep -x "$APP"); do ps -o command= -p "$p" | grep -q -- "--user-data-dir" || kill "$p"; done
 sleep 3
-open -a "$APP" --args \
+open -n -a "$APP" --args \
   "--remote-debugging-port=$PORT" "--remote-allow-origins=*" --restore-last-session \
   --disable-backgrounding-occluded-windows --disable-renderer-backgrounding \
   --disable-background-timer-throttling \
