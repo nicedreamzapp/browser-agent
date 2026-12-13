@@ -167,10 +167,10 @@ def test_keepalive_stops_when_lease_is_gone(scripted):
 def test_release_failure_is_swallowed(scripted, monkeypatch):
     real = broker_client._post
 
-    def post(path, payload):
+    def post(path, payload, base=None):
         if path == "/release":
             raise OSError("broker went away")
-        return real(path, payload)
+        return real(path, payload, base=base)
     monkeypatch.setattr(broker_client, "_post", post)
     with broker_client.lease("x"):
         pass
