@@ -333,13 +333,13 @@ def test_never_paused_with_a_viewer_attached(env):
 
 
 def test_reap_pauses_only_idle_unleased_vms(env):
-    e = dict(env, BB_DESKTOP_IDLE="1")
+    e = dict(env, BB_DESKTOP_IDLE="3")
     # never seen before: gets the full idle window first
     rc, r, _ = run(e, "reap")
     assert rc == 0 and vm_state(env) == "running" and "idle" in r["reap"]["default"]
     # an active lease is never paused, however long it is
     run(e, "lease", "busy")
-    time.sleep(1.2)
+    time.sleep(3.2)
     rc, r, _ = run(e, "reap")
     assert r["reap"]["default"] == "leased by busy" and vm_state(env) == "running"
     run(e, "release", "busy")           # pauses
@@ -349,8 +349,8 @@ def test_reap_pauses_only_idle_unleased_vms(env):
     st["default"]["lease"] = None       # as if released by hand without pausing
     json.dump(st, open(env["BB_DESKTOP_STATE"], "w"))
     rc, r, _ = run(e, "reap")
-    assert vm_state(env) == "running"   # used under a second ago
-    time.sleep(1.2)
+    assert vm_state(env) == "running"   # used under 3 seconds ago
+    time.sleep(3.2)
     rc, r, _ = run(e, "reap")
     assert r["reap"]["default"] is True and vm_state(env) == "paused"
     clear_calls(env)
