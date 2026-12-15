@@ -8,7 +8,9 @@ def call(port, method, params=None):
         if r.get('id')==1: ws.close(); return r
 src=call(9229,'Storage.getCookies')
 cs=src.get('result',{}).get('cookies',[])
-pat=('google.com','meta.ai','facebook.com','meta.com','gstatic','grok.com','x.ai','x.com','twitter.com','linkedin.com')
+# 2026-12-14: chatgpt/openai added so the AI-image runs can sign in too
+pat=('google.com','meta.ai','facebook.com','meta.com','gstatic','grok.com','x.ai','x.com','twitter.com','linkedin.com',
+     'chatgpt.com','openai.com','oaiusercontent.com','oaistatic.com','googleusercontent.com','auth0.com')
 keep=[c for c in cs if any(c['domain'].lstrip('.').endswith(p) for p in pat)]
 print('src total',len(cs),'keep',len(keep))
 def conv(c):

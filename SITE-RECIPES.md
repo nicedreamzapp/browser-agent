@@ -625,3 +625,38 @@ M5. Close the page in a `finally` block.
 - Grok in a fresh page: no images present, so any image>300 after send is new; check md5s against the others.
 - **X intent composer now opens as a dialog over the feed (2026-12-08):** `x.com/intent/post` shows the home feed's inline composer AND a `[role=dialog]` composer with the text. `document.querySelector('input[data-testid=fileInput]')` hits the feed's box, so the video went to the wrong composer. `_x_video_post.py` now scopes every selector to `[role=dialog]` first. Always check the screenshot shows the media INSIDE the box holding the text.
 - **LinkedIn video over ~100 MB hangs on "Loading" in a hidden tab (2026-12-08):** a 150 MB mp4 never left the Editor's Loading state; a 37 MB re-encode (`-b:v 6M -maxrate 7M`, same picture) went through in 2 s. Re-encode big videos under ~50 MB before posting.
+
+## Grok Imagine video, free tier (verified 2026-12-13, Jeremy harp statue)
+
+- Copy cookies with tools/copy-cookies-to-windowless.py, then grok.com/imagine works in the windowless broker. One lease for the whole job.
+- `button[aria-label=Video]`, upload with `DOM.setFileInputFiles` on `input[type=file]`. Options menus (pointerdown + click, then `[role=menuitemradio]`): `Video resolution` (480p free; 720p/1080p = paywall), `Video duration` (6/10/15s), `Video audio` (on by default; quoted lines are spoken).
+- Prompt into `.tiptap.ProseMirror` with focus() + execCommand('insertText'), click `button[aria-label=Submit]`. 10s clip takes 15-25s.
+- Video is a new post id: grab the new `<video>` src `assets.grok.com/.../generated/<id>/generated_video.mp4`, fetch with credentials from the tab.
+- Extend: button with text "Extend", type prompt, `button[aria-label="Make video"]`; result is a new post with the whole longer video. Free cap = 30s per chain, then Extend disappears; the plain box then REGENERATES the last segment, so start a new chain from the last frame and join with ffmpeg.
+- "You're 25% through your weekly limit" is only a notice; stop only on "hit your weekly limit". One 60s video (6 x 10s) used about a quarter of the free week.
+
+### Asking chat sites for generated PICTURES (verified 2026-12-14, Mongol steppe wallpaper batch)
+
+- **The windowless Brave starts signed out of everything.** `tools/copy-cookies-to-windowless.py`
+  copies the logins from his Brave (9229) into it (9230); chatgpt.com / openai.com /
+  oaiusercontent.com were added to its domain list that day, because without them Gemini worked
+  and ChatGPT did not. Run it before any chat-site job or the first lease lands on a sign-in page.
+- **Gemini serves generated pictures as `blob:` URLs.** `fetch(blob)` from the page throws
+  "Failed to fetch", and curl can't see them at all. Draw the `<img>` into a canvas and
+  `toDataURL('image/jpeg')` instead: blob: is same-origin so the canvas is not tainted. For
+  ChatGPT and Grok the canvas IS tainted (cross-origin CDN) but `fetch(src)` works, so try
+  canvas first, then fetch, then curl with `document.cookie`.
+- **Grok: the bare `<textarea>` on grok.com is hidden and matches `querySelector` first.** Name the
+  real composer `div.ProseMirror[aria-label="Message Grok"]`. grok.com also comes up as an empty
+  shell sometimes (body text is only "Skip to main content"); one `tab.goto(url)` reload inside the
+  SAME lease fixes it without tripping the two-opens-in-five-minutes guard. Poll for the composer
+  for ~90s instead of typing after a fixed sleep: these are SPAs and 8 seconds is not enough.
+- **Meta AI (www.meta.ai) could not be made to send.** No send button matched, `form.requestSubmit()`
+  found no form, and a dispatched Enter key did nothing; its composer kept the text and no picture
+  ever came back. Five prompts were moved to Gemini instead. Do not budget on Meta for images until
+  someone works its composer out.
+- **ChatGPT caps image generation fast** — 2 pictures, then every later prompt returns no image.
+  Plan on topping up from whichever site is still giving.
+- **Filter what you scrape.** Meta AI's 800x800 animated loading spinner was saved as a wallpaper.
+  Require naturalWidth >= 1000 and skip srcs matching spinner|loading|placeholder|avatar|icon|logo.
+  After the first hit, wait ~8s and re-scan: a low-res placeholder can swap to the full picture.
