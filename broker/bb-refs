@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+"""bb-refs: OPT-IN ref mode for the broker. agent-browser snapshots, refs and clicks, in the
+broker's own hidden tab.
+
+The default broker tools (bb-peek, bb-click, lease()) are unchanged: about 100 tokens a page.
+bb-refs costs more (a homepage is 1,400-2,900 tokens) but every button and link gets a ref
+(@e12) you click by ref, and `diff` shows what changed on the page. Use it on busy pages where
+clicking by text keeps missing.
+
+    bb-refs <owner> open <url> [purpose]   lease a hidden broker tab, print its refs
+    bb-refs <owner> snap [-c] [-s <css>] [--all] [--max N]
+                                           refs of the page now (interactive only unless --all)
+    bb-refs <owner> click @eN [wait_s]     trusted click by ref, then what changed
+    bb-refs <owner> fill @eN <text>        clear and type into a field by ref
+    bb-refs <owner> press <key>            Enter, Tab, ...
+    bb-refs <owner> diff                   what changed since the last snapshot
+    bb-refs <owner> url                    where the tab is now
+    bb-refs <owner> ab <cmd> [args]        any other safe agent-browser command on this tab
+    bb-refs <owner> close                  end the agent-browser session and release the lease
+    bb-refs list                           this machine's open bb-refs sessions
+
+How it connects: POST /lease on the broker (same five rules, same reopen guard, hidden tab),
+then agent-browser --cdp <that lease's page socket>. It never uses --auto-connect, --profile,
+a browser it launches itself, or any other tab: agent-browser sees exactly one tab, the lease's.
+Commands that read or write cookies, saved state or auth are refused. Before every input the
+tab is woken (focus emulation + lifecycle active) so clicks land in a hidden tab.
+agent-browser: vercel-labs/agent-browser, Apache-2.0 (npm install -g agent-browser@0.45.1).
+
+Exit 0 ok · 1 error / broker down · 2 usage or refused command · 5 stop and ask (broker said so).
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, HERE)
+API = os.environ.get("BROKER_URL", "http://127.0.0.1:9223")
+STATE = Path.home() / ".cache/bb-refs"
+TTL = int(os.environ.get("BB_REFS_TTL", 600))
+AB_CONFIG = STATE / "agent-browser.json"
+# agent-browser subcommands that only read the page or act on it like a person would
+SAFE = {"snapshot", "click", "dblclick", "fill", "type", "press", "keyboard", "hover", "focus", "check",
+        "uncheck", "select", "scroll", "scrollintoview", "wait", "get", "is", "find", "diff", "screenshot",
+        "back", "forward", "open", "goto", "navigate", "upload", "drag", "mouse"}
+INPUT = {"click", "dblclick", "fill", "type", "press", "keyboard", "hover", "focus", "check", "uncheck",
+         "select", "scroll", "scrollintoview", "upload", "drag", "mouse", "find"}
+BAD_FLAGS = ("--auto-connect", "--cdp", "--profile", "--state", "--restore", "--session", "--session-name",
+             "--executable-path", "--provider", "--headed", "--extension", "--config", "--namespace")
+
+
+def die(msg, code=1):
+    sys.stderr.write("bb-refs: " + msg + "\n")
+    sys.exit(code)
+
+
+def api(path, payload=None):
+    req = Request(API + path, data=None if payload is None else json.dumps(payload).encode(),
+                  headers={"Content-Type": "application/json"}, method="GET" if payload is None else "POST")
+    try:
+        with urlopen(req, timeout=60) as r:
+            return json.load(r)
+    except HTTPError as e:
+        try:
+            body = json.load(e)
+        except Exception:
+            body = {"error": str(e)}
+        if body.get("stop_and_ask") or e.code in (423, 429):
+            die(body.get("error", "broker refused"), 5)
+        die("broker %s: %s" % (e.code, body.get("error")))
+    except OSError as e:
+        die("broker not answering at %s (%s)" % (API, e))
+
+
+def safe_owner(owner):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,60}", owner):
+        die("owner: letters, digits, dash, dot, colon, underscore", 2)
+    return owner
+
+
+def state_file(owner):
+    return STATE / (re.sub(r"[^A-Za-z0-9_-]", "_", owner) + ".json")
+
+
+def load(owner):
+    f = state_file(owner)
+    if not f.exists():
+        die("no open bb-refs session for %s: run `bb-refs %s open <url>` first" % (owner, owner), 2)
+    return json.loads(f.read_text())
+
+
+def agent_browser():
+    ab = shutil.which("agent-browser") or next((p for p in ("/opt/homebrew/bin/agent-browser",
+                                                           "/usr/local/bin/agent-browser") if os.path.exists(p)), None)
+    if not ab:
+        die("agent-browser is not installed: npm install -g agent-browser@0.45.1")
+    return ab
+
+
+def ab(st, *args, check=True, capture=True):
+    """Run agent-browser on this lease's tab only."""
+    STATE.mkdir(parents=True, exist_ok=True)
+    if not AB_CONFIG.exists():
+        AB_CONFIG.write_text("{}\n")   # never load ~/.agent-browser/config.json (autoConnect, profiles)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("AGENT_BROWSER_")}
+    env.update(AGENT_BROWSER_CONFIG=str(AB_CONFIG), AGENT_BROWSER_SESSION=st["session"])
+    p = subprocess.run([agent_browser(), "--cdp", st["ws_url"], *args], env=env, text=True,
+                       capture_output=capture, timeout=120)
+    out = (p.stdout or "").replace("[agent-browser] launched browser\n", "")
+    if check and p.returncode != 0:
+        die("agent-browser %s failed: %s" % (args[0], (p.stderr or out).strip()[:600]))
+    return out
+
+
+def renew(st):
+    api("/renew", {"lease_id": st["lease_id"], "ttl": TTL})
+
+
+def wake(st):
+    """A hidden tab ignores clicks until it acts visible (SITE-RECIPES: buttons that only work when visible)."""
+    try:
+        from broker_client import Tab
+        t = Tab(st["ws_url"])
+        try:
+            t.wake()
+        finally:
+            t.ws.close()
+    except Exception as e:
+        sys.stderr.write("bb-refs: could not wake the tab (%s); trying anyway\n" % e)
+
+
+def show(text, limit):
+    lines = text.rstrip("\n").splitlines()
+    if limit and len(lines) > limit:
+        print("\n".join(lines[:limit]))
+        print("... %d more lines (--max 0 for all, or -s <css> to scope)" % (len(lines) - limit))
+    else:
+        print("\n".join(lines))
+
+
+def snap_args(rest):
+    args, limit, full = ["snapshot"], 200, False
+    it = iter(rest)
+    for a in it:
+        if a == "--all":
+            full = True
+        elif a == "--max":
+            limit = int(next(it, "200"))
+        elif a in ("-c", "--compact"):
+            args.append("-c")
+        elif a in ("-s", "--selector", "-d", "--depth"):
+            args += [a, next(it, "")]
+        else:
+            die("snap: unknown option %s" % a, 2)
+    if not full:
+        args.append("-i")
+    return args, limit
+
+
+def guard(args):
+    if not args or args[0] not in SAFE:
+        die("refused: `%s` is not a page command bb-refs allows (no cookies, state, auth, tabs, eval, "
+            "network or close; use `bb-refs <owner> close` to end)" % (args[0] if args else ""), 2)
+    for a in args:
+        if a.split("=", 1)[0] in BAD_FLAGS:
+            die("refused flag %s: bb-refs only drives the broker's own tab" % a, 2)
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__)
+        return
+    if argv[0] == "list":
+        for f in sorted(STATE.glob("*.json")) if STATE.exists() else []:
+            if f.name != AB_CONFIG.name:
+                st = json.loads(f.read_text())
+                print("%s  lease %s  tab %s" % (st["owner"], st["lease_id"], st["target_id"][:12]))
+        return
+    if len(argv) < 2:
+        die("usage: bb-refs <owner> open|snap|click|fill|press|diff|url|ab|close ...", 2)
+    owner, cmd, rest = safe_owner(argv[0]), argv[1], argv[2:]
+
+    if cmd == "open":
+        if not rest or not re.match(r"https?://", rest[0]):
+            die("open needs a full http(s) URL", 2)
+        if state_file(owner).exists():
+            die("%s already has a bb-refs tab: use it, or `bb-refs %s close` first (one tab per job)"
+                % (owner, owner), 2)
+        g = api("/lease", {"owner": owner, "url": rest[0], "hidden": True, "ttl": TTL,
+                           "purpose": " ".join(rest[1:]) or "bb-refs (agent-browser refs)"})
+        st = {"owner": owner, "lease_id": g["lease_id"], "target_id": g["target_id"], "ws_url": g["ws_url"],
+              "session": "bbrefs-" + re.sub(r"[^A-Za-z0-9_-]", "-", owner), "opened": time.time()}
+        STATE.mkdir(parents=True, exist_ok=True)
+        state_file(owner).write_text(json.dumps(st))
+        url, end = "", time.time() + 30        # the broker may pace a store's load; wait for the page
+        while time.time() < end:
+            url = ab(st, "get", "url", check=False).strip()
+            if url and not url.startswith("about:"):
+                break
+            time.sleep(1)
+        ab(st, "wait", "--load", "load", check=False)
+        print("tab %s leased (%s), url: %s" % (st["target_id"][:12], st["lease_id"], url))
+        show(ab(st, "snapshot", "-i"), 200)
+        return
+
+    st = load(owner)
+    renew(st)
+    if cmd == "close":
+        ab(st, "close", check=False)        # ends agent-browser's session; the broker swallows browser kills
+        r = api("/release", {"lease_id": st["lease_id"]})
+        state_file(owner).unlink(missing_ok=True)
+        print("released %s (tab closed: %s)" % (st["lease_id"], r.get("tab_closed")))
+        return
+    if cmd == "url":
+        print(ab(st, "get", "url").strip())
+        return
+    if cmd == "snap":
+        args, limit = snap_args(rest)
+        show(ab(st, *args), limit)
+        return
+    if cmd == "diff":
+        show(ab(st, "diff", "snapshot"), 200)
+        return
+    if cmd == "click":
+        if not rest or not rest[0].startswith("@"):
+            die("click needs a ref like @e12 (from snap)", 2)
+        wait = float(rest[1]) if len(rest) > 1 else 4.0
+        before = ab(st, "get", "url").strip()
+        wake(st)
+        print(ab(st, "click", rest[0]).strip())
+        end, now = time.time() + wait, before
+        while time.time() < end:
+            time.sleep(0.5)
+            now = ab(st, "get", "url", check=False).strip() or now
+            if now != before:
+                time.sleep(1.5)            # let the new page settle before anyone snapshots it
+                break
+        if now != before:
+            print("navigated: %s -> %s (run `bb-refs %s snap` for the new page's refs)" % (before, now, owner))
+        else:
+            print("same page: %s" % now)
+            show(ab(st, "diff", "snapshot", check=False), 60)
+        return
+    if cmd in ("fill", "press"):
+        guard([cmd] + rest)
+        wake(st)
+        print(ab(st, cmd, *rest).strip())
+        return
+    if cmd == "ab":
+        guard(rest)
+        if rest[0] in INPUT:
+            wake(st)
+        show(ab(st, *rest), 200)
+        return
+    die("unknown command %s (see bb-refs --help)" % cmd, 2)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
