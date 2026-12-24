@@ -7,7 +7,7 @@ bb-refs costs more (a homepage is 1,400-2,900 tokens) but every button and link 
 (@e12) you click by ref, and `diff` shows what changed on the page. Use it on busy pages where
 clicking by text keeps missing.
 
-    bb-refs <owner> open <url> [purpose]   lease a hidden broker tab, print its refs
+    bb-refs <owner> open <url>             open a hidden broker tab, print its refs
     bb-refs <owner> snap [-c] [-s <css>] [--all] [--max N]
                                            refs of the page now (interactive only unless --all)
     bb-refs <owner> click @eN [wait_s]     trusted click by ref, then what changed
@@ -16,17 +16,20 @@ clicking by text keeps missing.
     bb-refs <owner> diff                   what changed since the last snapshot
     bb-refs <owner> url                    where the tab is now
     bb-refs <owner> ab <cmd> [args]        any other safe agent-browser command on this tab
-    bb-refs <owner> close                  end the agent-browser session and release the lease
+    bb-refs <owner> close                  end the session; the broker closes its tab
     bb-refs list                           this machine's open bb-refs sessions
 
-How it connects: POST /lease on the broker (same five rules, same reopen guard, hidden tab),
-then agent-browser --cdp <that lease's page socket>. It never uses --auto-connect, --profile,
-a browser it launches itself, or any other tab: agent-browser sees exactly one tab, the lease's.
-Commands that read or write cookies, saved state or auth are refused. Before every input the
-tab is woken (focus emulation + lifecycle active) so clicks land in a hidden tab.
+How it connects: agent-browser --cdp to the broker's own CDP proxy (the port the 9223 broker
+serves, found from its process; BB_REFS_CDP overrides), as an ordinary browser-level broker client.
+The broker gives that client only the tab it opens (hidden, never focused, the same human-activity
+and store-pacing gates as every agent) and closes it when the session ends. Never a page socket:
+those are not filtered, so agent-browser could pick another tab (12/24, M5). It never uses
+--auto-connect, --profile or a browser of its own; `open` checks agent-browser sees exactly ONE tab
+and stops otherwise. Cookie, state, auth, tab, eval and network commands are refused. The tab is
+kept live (`tab keep live`) so clicks land while it stays hidden.
 agent-browser: vercel-labs/agent-browser, Apache-2.0 (npm install -g agent-browser@0.45.1).
 
-Exit 0 ok · 1 error / broker down · 2 usage or refused command · 5 stop and ask (broker said so).
+Exit 0 ok · 1 error / broker down · 2 usage or refused command.
 """
 import json
 import os
@@ -36,21 +39,14 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from urllib.error import HTTPError
-from urllib.request import Request, urlopen
 
-HERE = os.path.dirname(os.path.realpath(__file__))
-sys.path.insert(0, HERE)
 API = os.environ.get("BROKER_URL", "http://127.0.0.1:9223")
 STATE = Path.home() / ".cache/bb-refs"
-TTL = int(os.environ.get("BB_REFS_TTL", 600))
 AB_CONFIG = STATE / "agent-browser.json"
 # agent-browser subcommands that only read the page or act on it like a person would
 SAFE = {"snapshot", "click", "dblclick", "fill", "type", "press", "keyboard", "hover", "focus", "check",
         "uncheck", "select", "scroll", "scrollintoview", "wait", "get", "is", "find", "diff", "screenshot",
         "back", "forward", "open", "goto", "navigate", "upload", "drag", "mouse"}
-INPUT = {"click", "dblclick", "fill", "type", "press", "keyboard", "hover", "focus", "check", "uncheck",
-         "select", "scroll", "scrollintoview", "upload", "drag", "mouse", "find"}
 BAD_FLAGS = ("--auto-connect", "--cdp", "--profile", "--state", "--restore", "--session", "--session-name",
              "--executable-path", "--provider", "--headed", "--extension", "--config", "--namespace")
 
@@ -60,22 +56,28 @@ def die(msg, code=1):
     sys.exit(code)
 
 
-def api(path, payload=None):
-    req = Request(API + path, data=None if payload is None else json.dumps(payload).encode(),
-                  headers={"Content-Type": "application/json"}, method="GET" if payload is None else "POST")
+def cdp_endpoint():
+    """The broker's CDP proxy: the 922x port held by the same process as the lease API."""
+    if os.environ.get("BB_REFS_CDP"):
+        return os.environ["BB_REFS_CDP"]
+    api_port = (API.rsplit(":", 1)[-1].split("/")[0])
     try:
-        with urlopen(req, timeout=60) as r:
-            return json.load(r)
-    except HTTPError as e:
-        try:
-            body = json.load(e)
-        except Exception:
-            body = {"error": str(e)}
-        if body.get("stop_and_ask") or e.code in (423, 429):
-            die(body.get("error", "broker refused"), 5)
-        die("broker %s: %s" % (e.code, body.get("error")))
-    except OSError as e:
-        die("broker not answering at %s (%s)" % (API, e))
+        out = subprocess.run(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-Fpn"], capture_output=True,
+                             text=True, timeout=10).stdout
+    except Exception as e:
+        die("could not find the broker's CDP port (%s); set BB_REFS_CDP" % e)
+    ports, pid = {}, None
+    for line in out.splitlines():
+        if line.startswith("p"):
+            pid = line[1:]
+        elif line.startswith("n") and pid:
+            ports.setdefault(pid, set()).add(line.rsplit(":", 1)[-1])
+    for pid, ps in ports.items():
+        if api_port in ps:
+            cdp = sorted(p for p in ps if p != api_port and p.startswith("922"))
+            if cdp:
+                return "http://127.0.0.1:" + cdp[0]
+    die("broker not answering at %s: no CDP proxy found (is it running? curl %s/health)" % (API, API))
 
 
 def safe_owner(owner):
@@ -104,35 +106,18 @@ def agent_browser():
 
 
 def ab(st, *args, check=True, capture=True):
-    """Run agent-browser on this lease's tab only."""
+    """Run agent-browser in this owner's isolated broker session."""
     STATE.mkdir(parents=True, exist_ok=True)
     if not AB_CONFIG.exists():
         AB_CONFIG.write_text("{}\n")   # never load ~/.agent-browser/config.json (autoConnect, profiles)
     env = {k: v for k, v in os.environ.items() if not k.startswith("AGENT_BROWSER_")}
     env.update(AGENT_BROWSER_CONFIG=str(AB_CONFIG), AGENT_BROWSER_SESSION=st["session"])
-    p = subprocess.run([agent_browser(), "--cdp", st["ws_url"], *args], env=env, text=True,
+    p = subprocess.run([agent_browser(), "--cdp", st["cdp"], *args], env=env, text=True,
                        capture_output=capture, timeout=120)
     out = (p.stdout or "").replace("[agent-browser] launched browser\n", "")
     if check and p.returncode != 0:
         die("agent-browser %s failed: %s" % (args[0], (p.stderr or out).strip()[:600]))
     return out
-
-
-def renew(st):
-    api("/renew", {"lease_id": st["lease_id"], "ttl": TTL})
-
-
-def wake(st):
-    """A hidden tab ignores clicks until it acts visible (SITE-RECIPES: buttons that only work when visible)."""
-    try:
-        from broker_client import Tab
-        t = Tab(st["ws_url"])
-        try:
-            t.wake()
-        finally:
-            t.ws.close()
-    except Exception as e:
-        sys.stderr.write("bb-refs: could not wake the tab (%s); trying anyway\n" % e)
 
 
 def show(text, limit):
@@ -180,7 +165,7 @@ def main(argv):
         for f in sorted(STATE.glob("*.json")) if STATE.exists() else []:
             if f.name != AB_CONFIG.name:
                 st = json.loads(f.read_text())
-                print("%s  lease %s  tab %s" % (st["owner"], st["lease_id"], st["target_id"][:12]))
+                print("%s  via %s  since %s" % (st["owner"], st["cdp"], time.strftime("%H:%M", time.localtime(st["opened"]))))
         return
     if len(argv) < 2:
         die("usage: bb-refs <owner> open|snap|click|fill|press|diff|url|ab|close ...", 2)
@@ -192,30 +177,29 @@ def main(argv):
         if state_file(owner).exists():
             die("%s already has a bb-refs tab: use it, or `bb-refs %s close` first (one tab per job)"
                 % (owner, owner), 2)
-        g = api("/lease", {"owner": owner, "url": rest[0], "hidden": True, "ttl": TTL,
-                           "purpose": " ".join(rest[1:]) or "bb-refs (agent-browser refs)"})
-        st = {"owner": owner, "lease_id": g["lease_id"], "target_id": g["target_id"], "ws_url": g["ws_url"],
-              "session": "bbrefs-" + re.sub(r"[^A-Za-z0-9_-]", "-", owner), "opened": time.time()}
+        st = {"owner": owner, "cdp": cdp_endpoint(), "opened": time.time(),
+              "session": "bbrefs-" + re.sub(r"[^A-Za-z0-9_-]", "-", owner)}
         STATE.mkdir(parents=True, exist_ok=True)
         state_file(owner).write_text(json.dumps(st))
-        url, end = "", time.time() + 30        # the broker may pace a store's load; wait for the page
-        while time.time() < end:
-            url = ab(st, "get", "url", check=False).strip()
-            if url and not url.startswith("about:"):
-                break
-            time.sleep(1)
+        # look before navigating: a broker client sees only its own tab, so this must be one blank tab
+        tabs = [l for l in ab(st, "tab", "list").splitlines() if re.match(r"\W*\[t\d+\]", l.strip())]
+        if len(tabs) > 1 or any("about:blank" not in t for t in tabs):
+            ab(st, "close", check=False)
+            state_file(owner).unlink(missing_ok=True)
+            die("refused: agent-browser saw %d tab(s) that are not its own blank tab; closed it. Ask the human."
+                % len(tabs))
+        ab(st, "open", rest[0])
+        ab(st, "tab", "keep", "live", check=False)     # acts visible to the page, stays hidden
         ab(st, "wait", "--load", "load", check=False)
-        print("tab %s leased (%s), url: %s" % (st["target_id"][:12], st["lease_id"], url))
+        print("bb-refs tab open for %s via the broker (%s): %s" % (owner, st["cdp"], ab(st, "get", "url").strip()))
         show(ab(st, "snapshot", "-i"), 200)
         return
 
     st = load(owner)
-    renew(st)
     if cmd == "close":
-        ab(st, "close", check=False)        # ends agent-browser's session; the broker swallows browser kills
-        r = api("/release", {"lease_id": st["lease_id"]})
+        ab(st, "close", check=False)   # the broker swallows the browser kill and closes this client's tab
         state_file(owner).unlink(missing_ok=True)
-        print("released %s (tab closed: %s)" % (st["lease_id"], r.get("tab_closed")))
+        print("closed %s's bb-refs session (the broker closes its tab with it)" % owner)
         return
     if cmd == "url":
         print(ab(st, "get", "url").strip())
@@ -232,7 +216,7 @@ def main(argv):
             die("click needs a ref like @e12 (from snap)", 2)
         wait = float(rest[1]) if len(rest) > 1 else 4.0
         before = ab(st, "get", "url").strip()
-        wake(st)
+        ab(st, "scrollintoview", rest[0], check=False)   # a ref below the fold is refused otherwise
         print(ab(st, "click", rest[0]).strip())
         end, now = time.time() + wait, before
         while time.time() < end:
@@ -249,13 +233,10 @@ def main(argv):
         return
     if cmd in ("fill", "press"):
         guard([cmd] + rest)
-        wake(st)
         print(ab(st, cmd, *rest).strip())
         return
     if cmd == "ab":
         guard(rest)
-        if rest[0] in INPUT:
-            wake(st)
         show(ab(st, *rest), 200)
         return
     die("unknown command %s (see bb-refs --help)" % cmd, 2)
