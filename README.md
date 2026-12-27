@@ -699,3 +699,7 @@ MIT. See [LICENSE](LICENSE) (the broker keeps its own copy in [broker/LICENSE](b
 ## Site recipes
 
 Real sites have quirks (LinkedIn's composer, opt-out forms, background tabs that ignore real input). The running list lives in [SITE-RECIPES.md](SITE-RECIPES.md). When an agent learns a new one, it gets added there right away.
+
+---
+
+**More from me:** [Claude Code Local](https://github.com/nicedreamzapp/claude-code-local), Claude Code on your own computer when your usage runs out · [MLX models on Hugging Face](https://huggingface.co/divinetribe) · [all my projects](https://github.com/nicedreamzapp)
