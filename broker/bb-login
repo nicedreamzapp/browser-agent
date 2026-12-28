@@ -2,6 +2,12 @@
 """bb-login <site> [--user U] [--url URL] [--keep] [--notify] [--json] [--force] [--wait N]
 
 Hands-free login for the browser agent: the agent is the owner's hands.
+Step 1 (12/27): his session first. One hidden tab in the owner's OWN Brave (his cookies):
+already signed in -> already_logged_in; a "Continue with Instagram/Google/Apple/Facebook/GitHub"
+button whose provider he is signed into -> trusted click -> logged_in. No password, no code.
+Step 1b: if his Brave here can't, the same step runs in his Brave on the other Mac (mini <-> M5,
+through the VPS relay, BA_SESSION_PEERS); a win there reports machine=<peer>: run the job there.
+Only when both fail (or --no-session) does the vault flow below run, unchanged.
 One hidden broker lease (windowless Brave when the machine has it, else a hidden tab in his
 Brave; never bb-show), opens the site's login page from the password vault entry (reached over ssh, see login.env), fills username +
 password, submits, and reports one of:
@@ -21,7 +27,7 @@ end unless --keep (or a captcha) keeps it; a kept tab closes itself when the lea
 (KEEP_TTL) or with `BROKER_URL=<broker> bb-close <owner>`.
 
 Exit: 0 logged in (or already) · 2 needs code · 3 captcha · 4 wrong password · 5 stuck
-      6 no vault entry · 7 refused (bank/gov/one-session site without --force)
+      6 no vault entry · 7 refused (bank/gov/one-session site without --force) · 5 also = no_session (--session-only)
 
 Config: environment variables, or ~/.config/browser-agent/login.env (KEY=value lines, git-ignored,
 never in the repo). Keys:
@@ -136,17 +142,19 @@ def login_url(row, override=None):
 
 
 # ---------- broker lease (REST, so --keep can leave the tab alive on a TTL) ----------
-def post(path, body):
-    req = Request(BROKER + path, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"},
+def post(path, body, base=None):
+    req = Request((base or BROKER) + path, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"},
                   method="POST")
     with urlopen(req, timeout=60) as r:
         return json.load(r)
 
 
 class Lease:
-    def __init__(self, owner, url):
+    def __init__(self, owner, url, base=None):
         self.owner = owner
-        self.g = post("/lease", {"owner": owner, "url": url, "purpose": "bb-login", "hidden": True, "ttl": 300})
+        self.base = base or BROKER
+        self.g = post("/lease", {"owner": owner, "url": url, "purpose": "bb-login", "hidden": True, "ttl": 300},
+                      self.base)
         self.stop = threading.Event()
         self.ttl = 300
         threading.Thread(target=self._renew, daemon=True).start()
@@ -155,7 +163,7 @@ class Lease:
     def _renew(self):
         while not self.stop.wait(60):
             try:
-                post("/renew", {"lease_id": self.g["lease_id"], "ttl": self.ttl})
+                post("/renew", {"lease_id": self.g["lease_id"], "ttl": self.ttl}, self.base)
             except Exception:
                 pass
 
@@ -163,14 +171,14 @@ class Lease:
         self.stop.set()
         if keep:
             try:
-                post("/renew", {"lease_id": self.g["lease_id"], "ttl": KEEP_TTL})
+                post("/renew", {"lease_id": self.g["lease_id"], "ttl": KEEP_TTL}, self.base)
             except Exception:
                 pass
             self.tab.close()
             return
         self.tab.close()
         try:
-            post("/release", {"lease_id": self.g["lease_id"]})
+            post("/release", {"lease_id": self.g["lease_id"]}, self.base)
         except Exception:
             pass
 
@@ -445,6 +453,201 @@ def cap_hint(owner):
     return " Tab kept as owner %s." % owner
 
 
+
+# ---------- step 1: his own Brave session (12/27) ----------
+# Matt 12/27: a chat spent hours on threads.com in the empty windowless profile and sent
+# him ~5 Instagram codes while his own Brave was already signed into Instagram; he got in
+# with 2 clicks ("Continue with Instagram"). So: his session first, the vault last.
+MATT_BROKER = os.environ.get("BROKER_URL", "http://127.0.0.1:9223")
+SITE_URLS = {"threads": "https://www.threads.com/", "threads.net": "https://www.threads.com/",
+             "x": "https://x.com/home", "twitter": "https://x.com/home"}
+# provider -> (url to read cookies for, cookie names that mean "signed in"). Values never read.
+PROVIDERS = {
+    "instagram": ("https://www.instagram.com/", ("sessionid",)),
+    "facebook": ("https://www.facebook.com/", ("c_user",)),
+    "google": ("https://accounts.google.com/", ("SID", "__Secure-1PSID", "__Secure-3PSID")),
+    "apple": ("https://appleid.apple.com/", ("myacinfo",)),
+    "github": ("https://github.com/", ("user_session",)),
+    "microsoft": ("https://login.live.com/", ("ESTSAUTHPERSISTENT", "__Host-MSAAUTH")),
+}
+
+SESSION_JS = r"""(()=>{
+const vis=e=>{if(!e)return false;const r=e.getBoundingClientRect();const s=getComputedStyle(e);return r.width>2&&r.height>2&&s.visibility!=='hidden'&&s.display!=='none'&&!e.disabled};
+const dq=sel=>{const o=[];const w=r=>{r.querySelectorAll('*').forEach(e=>{if(e.matches(sel))o.push(e);if(e.shadowRoot)w(e.shadowRoot)})};w(document);return o};
+const ins=dq('input').filter(vis);
+const pw=ins.filter(i=>i.type==='password').length;
+const els=dq('a,button,[role=button],[role=link],input[type=submit],input[type=button]').filter(vis);
+const lab=e=>((e.innerText||e.value||e.getAttribute('aria-label')||'').replace(/\s+/g,' ').trim()).slice(0,60);
+const out={url:location.href,ready:document.readyState,pw,len:(document.body?document.body.innerText:'').length,login:[],sso:[],hop:[]};
+const txt=(document.body?document.body.innerText:'').slice(0,4000);
+out.signed=/\b(sign out|log out|logout)\b/i.test(txt);
+for(const e of els){const t=lab(e);if(!t)continue;
+ let m=t.match(/^(?:continue|log ?in|sign ?in|sign up)\s+(?:with|using|via)\s+(instagram|google|apple|facebook|github|microsoft)\b/i);
+ if(m){out.sso.push({p:m[1].toLowerCase(),t});continue}
+ if(/^(continue|log ?in) as\s+\S/i.test(t)){out.sso.push({p:'as',t});continue}
+ if(/^(log ?in|sign ?in|login|signin|sign in \/ sign up|log in or sign up|log in to continue)$/i.test(t))out.login.push(t);
+ if(/^(continue|allow|authorize|confirm|yes, continue|next)$/i.test(t))out.hop.push(t);}
+return out})()"""
+
+FIND_CLICK_FN = r"""function(label){
+const vis=e=>{if(!e)return false;const r=e.getBoundingClientRect();const s=getComputedStyle(e);return r.width>2&&r.height>2&&s.visibility!=='hidden'&&s.display!=='none'&&!e.disabled};
+const dq=sel=>{const o=[];const w=r=>{r.querySelectorAll('*').forEach(e=>{if(e.matches(sel))o.push(e);if(e.shadowRoot)w(e.shadowRoot)})};w(document);return o};
+const lab=e=>((e.innerText||e.value||e.getAttribute('aria-label')||'').replace(/\s+/g,' ').trim()).slice(0,60);
+const e=dq('a,button,[role=button],[role=link],input[type=submit],input[type=button]').filter(vis).find(x=>lab(x)===label);
+if(!e)return null;
+try{window.open=(u)=>{if(u)location.href=u;return null}}catch(_){}  // popups stay in this hidden tab
+dq('a[target]').forEach(a=>a.removeAttribute('target'));
+e.scrollIntoView({block:'center'});const r=e.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}}"""
+
+PREFER = ["as", "instagram", "google", "apple", "facebook", "github", "microsoft"]
+
+
+def signed_providers(tab):
+    have = set()
+    for p, (u, names) in PROVIDERS.items():
+        try:
+            ck = tab.send("Network.getCookies", urls=[u]).get("cookies", [])
+        except Exception:
+            continue
+        if any(c.get("name") in names for c in ck):
+            have.add(p)
+    return have
+
+
+def sess_state(tab, secs=12):
+    """Poll until the page settles into signed-in or signed-out looks."""
+    end, s, first = time.time() + secs, {}, time.time()
+    while time.time() < end:
+        time.sleep(1.5)
+        s = ev(tab, SESSION_JS) or {}
+        if not s or s.get("ready") != "complete":
+            continue
+        if s.get("pw") or s.get("login") or s.get("sso"):
+            return s
+        if time.time() - first > 5 and s.get("len", 0) > 150:
+            return s
+    return s
+
+
+def looks_in(s, host):
+    h = (urlparse(s.get("url", "")).hostname or "").lower()
+    same = h.replace("www.", "").split(".")[-2:] == host.replace("www.", "").split(".")[-2:]
+    return bool(s) and same and not s.get("pw") and not s.get("login") and not s.get("sso") and \
+        s.get("len", 0) > 150 and not LOGINISH.search(urlparse(s.get("url", "")).path)
+
+
+def click_label(tab, label):
+    try:
+        tab.wake()
+    except Exception:
+        pass
+    pt = call(tab, FIND_CLICK_FN, label)
+    if not pt:
+        return False
+    time.sleep(0.4)
+    pt = call(tab, FIND_CLICK_FN, label) or pt
+    tab.mouse_click(pt["x"], pt["y"])
+    return True
+
+
+def session_first(url, host, owner):
+    """('already_logged_in'|'logged_in', line) or (None, why) to fall back to the vault."""
+    try:
+        L = Lease(owner + "-session", url, base=MATT_BROKER)
+    except Exception as e:
+        return None, "his Brave refused the tab (%s)" % str(e)[:100]
+    tab = L.tab
+    try:
+        tab.send("Page.enable")
+        try:
+            tab.send("Network.enable")
+        except Exception:
+            pass
+        s = sess_state(tab)
+        if looks_in(s, host):
+            return "already_logged_in", "%s: already logged in (his Brave session)." % host
+        have = signed_providers(tab)
+        tried = set()
+        for hop in range(5):
+            if not s.get("sso") and s.get("login") and hop == 0:      # home page: open the login view in-tab
+                click_label(tab, s["login"][0])
+                s = sess_state(tab)
+                if looks_in(s, host):
+                    return "already_logged_in", "%s: already logged in (his Brave session)." % host
+            cur = (urlparse(s.get("url", "")).hostname or "").lower()
+            on_target = looks_in(dict(s, pw=0, login=[], sso=[], len=999), host) or host.split(".")[-2] in cur
+            label = None
+            if s.get("sso"):
+                opts = sorted([o for o in s["sso"] if o["t"] not in tried and (o["p"] == "as" or o["p"] in have)],
+                              key=lambda o: PREFER.index(o["p"]))
+                label = opts[0]["t"] if opts else None
+            if not label and not on_target and s.get("pw"):
+                return None, "the provider page asked for a password (its session in his Brave is gone)"
+            if not label and not on_target and s.get("hop"):
+                label = next((t for t in s["hop"] if t not in tried), None)
+            if not label:
+                break
+            tried.add(label)
+            log("%s session step: clicking %r" % (host, label))
+            if not click_label(tab, label):
+                break
+            time.sleep(3)
+            s = sess_state(tab, 15)
+            if looks_in(s, host):
+                return "logged_in", "%s: logged in through his Brave session (%s)." % (host, label)
+        why = "no signed-in session and no usable sign-in button"
+        if s.get("sso"):
+            why += " (buttons: %s; his signed-in providers: %s)" % (
+                ", ".join(o["t"] for o in s["sso"]), ", ".join(sorted(have)) or "none")
+        return None, why
+    except Exception as e:
+        return None, "session step error (%s)" % str(e)[:100]
+    finally:
+        L.done(keep=False)
+
+
+
+def _peers():
+    p = os.environ.get("BA_SESSION_PEERS")
+    if p is None:
+        p = "mini" if HOME.endswith("/dtribe") else "m5"     # the M5's user is dtribe
+    return [x for x in p.split(",") if x.strip()] if os.environ.get("BB_LOGIN_PEER", "1") != "0" else []
+
+
+def peer_session(peer, site, url):
+    """Run step 1 in his Brave on the other Mac. Returns its result dict or None."""
+    safe = re.compile(r"^[\w.:/?=&%~-]+$")
+    if not safe.match(site) or (url and not safe.match(url)):
+        return None
+    # the relay's PATH can put a python without websocket first (M5 12/27): pick one that has it
+    cmd = "P=python3; $P -c \"import websocket\" 2>/dev/null || P=/usr/bin/python3; BB_LOGIN_PEER=0 $P ~/Scripts/bb-login %s --session-only --json%s" % (site, (" --url " + url) if url else "")
+    try:
+        r = subprocess.run(["ssh", "-o", "ConnectTimeout=10", "root@5.252.55.128",
+                            "/root/fia-run-on.sh %s '%s' 150" % (peer, cmd)],
+                           capture_output=True, text=True, timeout=180)
+    except Exception:
+        return None
+    for line in reversed((r.stdout or "").splitlines()):
+        line = line.strip()
+        if line.startswith("{") and '"status"' in line:
+            try:
+                return json.loads(line)
+            except ValueError:
+                pass
+    return None
+
+
+def session_url(site, row, override):
+    if override:
+        return override
+    if site.lower() in SITE_URLS:
+        return SITE_URLS[site.lower()]
+    if row:
+        return row.get("site") or row["url"]
+    if "." in site:
+        return "https://" + site.strip("/") + "/"
+    return "https://www.%s.com/" % site.lower()
+
 # ---------- main ----------
 def main():
     ap = argparse.ArgumentParser(description="Hands-free login from the password vault in a hidden tab.")
@@ -455,6 +658,8 @@ def main():
     ap.add_argument("--notify", action="store_true", help="text the owner the one-line result")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--force", action="store_true", help="allow a bank/gov/one-session site")
+    ap.add_argument("--no-session", action="store_true", help="skip step 1 (his own Brave session)")
+    ap.add_argument("--session-only", action="store_true", help="run step 1 here only, never the vault (exit 5 if no session)")
     ap.add_argument("--wait", type=int, default=90, help="seconds to wait for a 2FA code before texting the owner")
     a = ap.parse_args()
     t0 = time.time()
@@ -469,8 +674,33 @@ def main():
         sys.exit(code)
 
     row = pick(vault_rows(a.site), a.user)
+    fallback_why = ""
+    if not a.no_session:
+        surl = session_url(a.site, row, a.url)
+        shost = (urlparse(surl).hostname or a.site).lower()
+        if not REFUSE.search(shost) or a.force:
+            sw = shost.replace("www.", "").split(".")[0]
+            res.update(owner="bb-login-" + sw + "-session", broker=MATT_BROKER)
+            st, line = session_first(surl, shost, "bb-login-" + sw)
+            if st:
+                finish(st, line, 0, via="his_session")
+            fallback_why = line
+            if a.session_only:
+                finish("no_session", "%s: no usable session in his Brave here (%s)." % (shost, line), 5)
+            for peer in _peers():
+                log("%s session step failed here (%s); trying his Brave on the %s" % (shost, line, peer))
+                pr = peer_session(peer, a.site, a.url)
+                if pr and pr.get("status") in ("already_logged_in", "logged_in"):
+                    finish(pr["status"], "%s Run the job on the %s (fia-run-on.sh %s)." % (
+                        pr.get("line", shost).replace("his Brave session", "his %s Brave session" % peer), peer, peer),
+                        0, via="his_session", machine=peer)
+                fallback_why += "; %s: %s" % (peer, (pr or {}).get("line", "no answer"))
+            log("%s session step failed: %s; falling back to the vault" % (shost, fallback_why))
+    if a.session_only:
+        finish("no_session", "%s: session step not run (refused site or --no-session)." % a.site, 5)
     if not row:
-        finish("no_vault_entry", "No saved login for %s in the vault." % a.site, 6)
+        finish("no_vault_entry", "No saved login for %s in the vault%s." % (
+            a.site, (" (his Brave: %s)" % fallback_why) if fallback_why else ""), 6)
     url = login_url(row, a.url)
     host = (urlparse(url).hostname or a.site).lower()
     if REFUSE.search(host) and not a.force:

@@ -401,12 +401,18 @@ def visible_labels(tab):
 
 @contextmanager
 def lease(owner, url=None, purpose=None, hidden=True, ttl=TTL, step_timeout=None, matt_ok=False,
-          agent_mac=None, handback=False):
-    """Hidden jobs with a url run in the virtual Mac first (Matt 11/13, "fighting over the
+          agent_mac=None, handback=False, session=None):
+    """session="matt": a hidden tab in Matt's OWN Brave, with his cookies and logins (use it
+    when the job needs a site he is already signed into); the default stays as below.
+    Hidden jobs with a url run in the virtual Mac first (Matt 11/13, "fighting over the
     screen"): that one site's login is copied from his Brave into it, and the job never
     touches his screen. It falls back to a hidden tab in his Brave when the virtual Mac is
     busy or unset on this machine, the site is a one-session site (bank, government,
     Authorize.net), or agent_mac=False. BB_AGENT_MAC=0 turns it off everywhere."""
+    if session == "matt":
+        with _brave_lease(owner, url, purpose, hidden, ttl, step_timeout, matt_ok, handback) as tab:
+            yield tab
+        return
     if WINDOWLESS and hidden and not handback:
         with _brave_lease(owner, url, purpose, hidden, ttl, step_timeout, matt_ok, handback,
                           base=HIDDEN_BROKER) as tab:
